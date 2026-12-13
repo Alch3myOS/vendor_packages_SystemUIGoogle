@@ -60,32 +60,37 @@ object AmbientIndicationArtworkHelper {
         }
 
         CoroutineScope(Dispatchers.IO).launch {
-            val bitmap =
-                if (albumArtUri.scheme == "http" || albumArtUri.scheme == "https") {
-                    loadRemoteBitmap(albumArtUri)
-                } else {
-                    imageLoader.loadBitmapSync(
-                        ImageLoader.Uri(albumArtUri),
-                        targetWidth,
-                        targetWidth,
-                        android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE,
-                    )
+            try {
+                val bitmap =
+                    if (albumArtUri.scheme == "http" || albumArtUri.scheme == "https") {
+                        loadRemoteBitmap(albumArtUri)
+                    } else {
+                        imageLoader.loadBitmapSync(
+                            ImageLoader.Uri(albumArtUri),
+                            targetWidth,
+                            targetWidth,
+                            android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE,
+                        )
+                    }
+
+                if (bitmap == null) {
+                    mainHandler.post { callback(null, null, albumArtUri, null) }
+                    return@launch
                 }
 
-            if (bitmap == null) {
+                processBitmap(
+                    context,
+                    bitmap,
+                    albumArtUri,
+                    targetWidth,
+                    targetHeight,
+                    mainHandler,
+                    callback,
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to load album artwork for $albumArtUri", e)
                 mainHandler.post { callback(null, null, albumArtUri, null) }
-                return@launch
             }
-
-            processBitmap(
-                context,
-                bitmap,
-                albumArtUri,
-                targetWidth,
-                targetHeight,
-                mainHandler,
-                callback,
-            )
         }
     }
 
@@ -129,15 +134,22 @@ object AmbientIndicationArtworkHelper {
                 smallIcon: Drawable?,
             ) -> Unit,
     ) {
+        if (targetWidth <= 0 || targetHeight <= 0 || bitmap.width <= 0 || bitmap.height <= 0) {
+            bitmap.recycle()
+            mainHandler.post { callback(null, null, albumArtUri, null) }
+            return
+        }
+
         val wallpaperColors = WallpaperColors.fromBitmap(bitmap)
         if (wallpaperColors == null) {
+            bitmap.recycle()
             mainHandler.post { callback(null, null, albumArtUri, null) }
             return
         }
 
         val colorScheme = ColorScheme(wallpaperColors, false, ThemeStyle.CONTENT)
 
-        val iconSizePx = (48f * context.resources.displayMetrics.density).toInt()
+        val iconSizePx = (48f * context.resources.displayMetrics.density).toInt().coerceAtLeast(1)
         val smallIconBitmap = Bitmap.createScaledBitmap(bitmap, iconSizePx, iconSizePx, true)
         val smallIcon = BitmapDrawable(context.resources, smallIconBitmap)
 
@@ -159,21 +171,29 @@ object AmbientIndicationArtworkHelper {
         val artworkDrawable = BitmapDrawable(context.resources, artworkBitmap)
 
         val drawable = context.getDrawable(com.android.systemui.res.R.drawable.qs_media_scrim)
-        val scrimDrawable = (if (drawable != null) drawable.mutate() else null) as GradientDrawable
-        val secondaryTone20 = colorScheme.materialScheme.secondaryPalette.tone(20)
-        scrimDrawable.setColors(
-            intArrayOf(
-                getColorWithAlpha(secondaryTone20, 0.65f),
-                getColorWithAlpha(secondaryTone20, 0.75f),
-            )
-        )
+        val scrimDrawable = drawable?.mutate() as? GradientDrawable
+        val layers =
+            if (scrimDrawable != null) {
+                val secondaryTone20 = colorScheme.materialScheme.secondaryPalette.tone(20)
+                scrimDrawable.setColors(
+                    intArrayOf(
+                        getColorWithAlpha(secondaryTone20, 0.65f),
+                        getColorWithAlpha(secondaryTone20, 0.75f),
+                    )
+                )
+                arrayOf<Drawable>(artworkDrawable, scrimDrawable)
+            } else {
+                arrayOf<Drawable>(artworkDrawable)
+            }
 
-        val layeredArtwork = LayerDrawable(arrayOf(artworkDrawable, scrimDrawable))
+        val layeredArtwork = LayerDrawable(layers)
 
         val result = ArtworkResult(albumArtUri, layeredArtwork, colorScheme, smallIcon)
         lastArtworkResult = result
 
-        bitmap.recycle()
+        if (smallIconBitmap !== bitmap) {
+            bitmap.recycle()
+        }
 
         mainHandler.post { callback(layeredArtwork, colorScheme, albumArtUri, smallIcon) }
     }
